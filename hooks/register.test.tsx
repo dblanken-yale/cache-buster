@@ -216,9 +216,10 @@ async function mainTurn($: any, calls: unknown[] = []) {
   await $.turn.complete({ turnId: 't', answer: '' } as never)
 }
 
-// lsof answers with `held` for each output file: a pid while the shell runs, '' once it ended
-// (exit 1), or '' with another exit code when lsof itself failed.
-function setup(on: any, agents: unknown[] = [], held: { stdout: string; exitCode?: number } = { stdout: '123\n' }) {
+// lsof -F a answers with `held` for each output file: a writer while the shell runs, '' once
+// nothing holds it (exit 1), or '' with another exit code when lsof itself failed.
+const WRITER = 'p123\nf1\naw\n'
+function setup(on: any, agents: unknown[] = [], held: { stdout: string; exitCode?: number } = { stdout: WRITER }) {
   const clock = mock.clock(on, { now: 1_000_000 })
   const prompts: string[] = []
   const lsof: string[][] = []
@@ -244,11 +245,15 @@ function setup(on: any, agents: unknown[] = [], held: { stdout: string; exitCode
     }
     return { result: {} } as never
   })
+  // Prompts submitted, the check-in's and notifications'; a notification is dropped when
+  // ctl.dropNotifications is set, as a hook beneath the plugin might.
+  const ctl = { dropNotifications: false }
   on('prompt.submit', (_: unknown, e: { text: string }) => {
+    if (ctl.dropNotifications && e.text.includes('<task-id>')) return { drop: 'test' } as never
     prompts.push(e.text)
     return { text: e.text } as never
   })
-  return { clock, prompts, lsof }
+  return { clock, prompts, lsof, ctl }
 }
 
 test('check-in fires at 56m on the 60m cache while a background task runs', async ($, on) => {
@@ -259,7 +264,7 @@ test('check-in fires at 56m on the 60m cache while a background task runs', asyn
   await clock.advance(60_000)
   expect(prompts.length).toBe(1)
   expect(prompts[0]).toContain('build the thing (shell)')
-  expect(lsof).toEqual([['lsof', '-t', '--', '/tmp/x/b1.output']])
+  expect(lsof).toEqual([['lsof', '-F', 'a', '--', '/tmp/x/b1.output']])
 })
 
 test('no check-in when nothing is running', async ($, on) => {
@@ -280,6 +285,39 @@ test('a finished task stops the check-in', async ($, on) => {
   await mainTurn($)
   await clock.advance(57 * 60_000)
   expect(prompts).toEqual([])
+})
+
+const checkIns = (prompts: string[]) => prompts.filter((p) => p.startsWith('cache-buster check-in'))
+
+// A notification that lands while a turn runs is delivered into that turn: prompt.submit fires
+// with the running turn's id, and no turn.start of its own follows.
+test('a notification delivered mid-turn stops the check-in', async ($, on) => {
+  const { clock, prompts } = setup(on)
+  await mainTurn($, [SHELL])
+  await $.prompt.submit({
+    text: '<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>',
+    wait: false,
+    origin: { kind: 'task-notification' },
+    turnId: 't',
+  } as never)
+  await mainTurn($)
+  await clock.advance(57 * 60_000)
+  expect(checkIns(prompts)).toEqual([])
+})
+
+test('a notification a hook beneath drops leaves the task tracked', async ($, on) => {
+  const { clock, prompts, ctl } = setup(on)
+  ctl.dropNotifications = true
+  await mainTurn($, [SHELL])
+  await $.prompt.submit({
+    text: '<task-notification><task-id>b1</task-id><status>completed</status></task-notification>',
+    wait: false,
+    origin: { kind: 'task-notification' },
+    turnId: 't',
+  } as never)
+  await mainTurn($)
+  await clock.advance(56 * 60_000)
+  expect(checkIns(prompts).length).toBe(1)
 })
 
 test('a monitor event that is not its end keeps the check-in', async ($, on) => {
@@ -334,6 +372,22 @@ test('a shell whose output file nothing holds open does not trigger the check-in
   await mainTurn($, [SHELL])
   await clock.advance(56 * 60_000)
   expect(prompts).toEqual([])
+})
+
+// Claude Code holds a running task's output file open to read it; a reader left behind once
+// the shell ended must not keep the shell listed.
+test('a shell whose output file only a reader holds does not trigger the check-in', async ($, on) => {
+  const { clock, prompts } = setup(on, [], { stdout: 'p456\nf31\nar\n', exitCode: 0 })
+  await mainTurn($, [SHELL])
+  await clock.advance(56 * 60_000)
+  expect(prompts).toEqual([])
+})
+
+test('a shell whose output file a reader and writer hold still triggers the check-in', async ($, on) => {
+  const { clock, prompts } = setup(on, [], { stdout: 'p456\nf31\nar\np123\nf1\nau\n', exitCode: 0 })
+  await mainTurn($, [SHELL])
+  await clock.advance(56 * 60_000)
+  expect(prompts.length).toBe(1)
 })
 
 test('compact keeps the tracked work', async ($, on) => {
