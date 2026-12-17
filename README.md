@@ -77,8 +77,8 @@ It only fires while Claude is idle, and only if something is still running. It c
 How it knows what is running:
 
 - background shells, monitors and workflows are recorded when Claude starts them (`tool.call`)
-- a task is done once its notification starts a turn (`turn.start`), or Claude stops it with TaskStop
-- for shells, also once `lsof` shows nothing holds the output file open; for monitors, once their time limit passes
+- a task is done once its notification reaches Claude, or Claude stops it with TaskStop. A notification that arrives while Claude is idle starts a turn of its own (`turn.start`); one that arrives mid-reply is delivered into the running turn (`prompt.submit`, origin `task-notification`)
+- for shells, also once `lsof` shows nothing holds the output file open for writing (Claude Code itself keeps a reader on it, which doesn't count); for monitors, once their time limit passes
 - subagents come from the agent list, which says whether each is still running
 
 The mod does not hook `Stop` or `session.append`. On Team and Enterprise accounts the built-in `cc-plugin-sec-default` plugin passes those two straight past every plugin and Claude Code shows a "hook was skipped" notice on every turn, so leaving them out keeps that notice away. A persistent monitor counts as running until its notification or a TaskStop ends it.

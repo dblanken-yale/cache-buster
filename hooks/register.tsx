@@ -88,7 +88,9 @@ function absorbNotification(text: string) {
 }
 
 // Drop tasks that ended without a notification turn: a monitor past its limit, or a shell
-// whose output file nothing holds open any more.
+// whose output file nothing holds open for writing any more. Readers don't count: Claude Code
+// itself holds a running task's output file open to read it, and a reader that stays (a
+// leaked handle, a tail) would otherwise keep a finished shell listed for good.
 async function prune($: EngineInterface) {
   const t = await $.clock.now()
   const ended = new Set<string>()
@@ -96,9 +98,10 @@ async function prune($: EngineInterface) {
     if (w.endsAt !== undefined && t > w.endsAt) ended.add(w.id)
     if (w.type !== 'shell' || !w.outputPath) continue
     try {
-      const held = await $.process.run(['lsof', '-t', '--', w.outputPath])
+      // -F a prints each open's access mode on its own line: `ar`, `aw` or `au` (read and write).
+      const held = await $.process.run(['lsof', '-F', 'a', '--', w.outputPath])
       // lsof exits 1 when nothing holds the file; any other failure proves nothing.
-      if (held.exitCode <= 1 && held.stdout.trim() === '') ended.add(w.id)
+      if (held.exitCode <= 1 && !/^a[wu]/m.test(held.stdout)) ended.add(w.id)
     } catch {
       // No lsof: the notification still ends the task.
     }
@@ -216,6 +219,14 @@ export const register: Register = (on, options) => {
   on('turn.start', async ($, e, next) => {
     if (!e.agentId && e.text.includes('<task-id>')) absorbNotification(e.text)
     return next(e)
+  })
+
+  // One that lands while a turn runs is delivered into that turn instead: prompt.submit
+  // carries it (origin task-notification, the running turn's id), and no turn.start follows.
+  on('prompt.submit', async ($, e, next) => {
+    const r = await next(e)
+    if (e.origin?.kind === 'task-notification' && !('drop' in r && r.drop)) absorbNotification(e.text)
+    return r
   })
 
   on('tool.call', async ($, e, next) => {
